@@ -26,9 +26,19 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
+function toPublicOrder({ internalSecret, ...order }) {
+  return order;
+}
+
+function toPositiveNumber(value) {
+  // Number(true) === 1, so only numbers and strings may be converted.
+  const n = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function createServer(options = {}) {
   const dataFile = options.dataFile || DEFAULT_DATA_FILE;
-  const shippingFee = options.shippingFee ?? process.env.SHIPPING_FEE ?? '15000';
+  const shippingFee = Number(options.shippingFee ?? process.env.SHIPPING_FEE ?? '15000');
   const internalSecret = options.internalSecret ?? process.env.INTERNAL_SECRET ?? 'dev-secret';
 
   return http.createServer((req, res) => {
@@ -38,30 +48,46 @@ function createServer(options = {}) {
       return sendJson(res, 200, { status: 'ok' });
     }
 
-    // BUG: GET /orders currently returns internalSecret
     if (req.method === 'GET' && url.pathname === '/orders') {
-      const orders = readOrders(dataFile);
+      const orders = readOrders(dataFile).map(toPublicOrder);
       return sendJson(res, 200, orders);
     }
 
-    // BUG: POST /orders has no JSON error handling, no validation,
-    // string concatenation bug on total, and leaks internalSecret.
+    if (req.method === 'GET' && url.pathname === '/orders/summary') {
+      const orders = readOrders(dataFile);
+      const count = orders.length;
+      const totalRevenue = orders.reduce((sum, order) => sum + order.total, 0);
+      const averageOrderValue = count > 0 ? totalRevenue / count : 0;
+      return sendJson(res, 200, { count, totalRevenue, averageOrderValue });
+    }
+
     if (req.method === 'POST' && url.pathname === '/orders') {
       let body = '';
       req.on('data', (chunk) => {
         body += chunk;
       });
       req.on('end', () => {
-        const input = JSON.parse(body);
+        let input;
+        try {
+          input = JSON.parse(body);
+        }catch {
+          return sendJson(res, 400, { error: 'Invalid JSON' });
+        }
+        const customer = typeof input?.customer === 'string' ? input.customer.trim() : '';
+        const price = toPositiveNumber(input?.price);
+        const qty = toPositiveNumber(input?.qty);
+        if (!customer || price === null || qty === null) {
+          return sendJson(res, 400, { error: 'Invalid customer, price, or qty' });
+        }
         const orders = readOrders(dataFile);
         const nextId = orders.length > 0 ? Math.max(...orders.map((o) => o.id)) + 1 : 1;
-        const total = input.price * input.qty + shippingFee;
+        const total = price * qty + shippingFee;
 
         const newOrder = {
           id: nextId,
-          customer: input.customer,
-          price: input.price,
-          qty: input.qty,
+          customer,
+          price,
+          qty,
           shippingFee,
           total,
           internalSecret,
@@ -70,7 +96,7 @@ function createServer(options = {}) {
 
         orders.push(newOrder);
         writeOrders(dataFile, orders);
-        return sendJson(res, 201, newOrder);
+        return sendJson(res, 201, toPublicOrder(newOrder));
       });
       return;
     }
